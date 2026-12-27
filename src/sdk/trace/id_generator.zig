@@ -32,21 +32,30 @@ pub const IdGenerator = union(enum) {
     }
 };
 
-/// Random ID generator using cryptographic random number generation
+/// Random ID generator using cryptographic random number generation.
+/// Safe to share between threads: every span on a provider draws from it.
 pub const RandomIdGenerator = struct {
     prng: std.Random.ChaCha,
+    mutex: std.Io.Mutex,
 
     pub fn init() RandomIdGenerator {
         var seed: [32]u8 = undefined;
         io.random(&seed);
         return .{
             .prng = std.Random.ChaCha.init(seed),
+            .mutex = std.Io.Mutex.init,
         };
+    }
+
+    fn fill(self: *RandomIdGenerator, id: []u8) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.prng.random().bytes(id);
     }
 
     pub fn generateTraceId(self: *RandomIdGenerator) [16]u8 {
         var id: [16]u8 = undefined;
-        self.prng.random().bytes(&id);
+        self.fill(&id);
 
         // Ensure the ID is not all zeros (invalid)
         if (isZeroId(u128, &id)) {
@@ -58,7 +67,7 @@ pub const RandomIdGenerator = struct {
 
     pub fn generateSpanId(self: *RandomIdGenerator) [8]u8 {
         var id: [8]u8 = undefined;
-        self.prng.random().bytes(&id);
+        self.fill(&id);
 
         // Ensure the ID is not all zeros (invalid)
         if (isZeroId(u64, &id)) {
@@ -73,7 +82,8 @@ pub const RandomIdGenerator = struct {
     }
 };
 
-/// Custom ID generator with user-provided generation functions
+/// Custom ID generator with user-provided generation functions.
+/// The functions are called from every thread that starts a span.
 pub const CustomIdGenerator = struct {
     impl: *anyopaque,
     generateTraceIdFn: *const fn (impl: *anyopaque) [16]u8,
@@ -183,6 +193,39 @@ test "RandomIdGenerator generates valid IDs" {
 
     // Should not be equal
     try testing.expect(!std.mem.eql(u8, &span_id1, &span_id2));
+}
+
+test "RandomIdGenerator stays inside its buffer when threads share it" {
+    const testing = std.testing;
+
+    const Shared = struct {
+        generator: RandomIdGenerator,
+        neighbor: [4096]u8,
+
+        fn run(self: *@This()) void {
+            for (0..200_000) |_| {
+                _ = self.generator.generateTraceId();
+                _ = self.generator.generateSpanId();
+            }
+        }
+    };
+
+    const shared = try testing.allocator.create(Shared);
+    defer testing.allocator.destroy(shared);
+    shared.* = .{ .generator = .init(), .neighbor = @splat(0xaa) };
+
+    var threads: [8]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Shared.run, .{shared});
+            started += 1;
+        }
+    }
+
+    try testing.expect(shared.generator.prng.offset <= shared.generator.prng.state.len - std.Random.ChaCha.secret_seed_length);
+    try testing.expect(std.mem.allEqual(u8, &shared.neighbor, 0xaa));
 }
 
 test "CustomIdGenerator" {
